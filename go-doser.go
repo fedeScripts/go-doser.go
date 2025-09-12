@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-// === Configuración y Flags === //
+// === Configuración y Flags ===
 type Config struct {
 	Method         string
 	URL            string
@@ -45,25 +45,26 @@ func parseFlags() Config {
 		maxReq          int
 	)
 
-	normalizeDoubleDash()
-	flag.BoolVar(&noColor, "no-color", false, "Muestra la salida del script sin colores (Default: false)")
-	flag.StringVar(&getURL, "g", "", "Usar método GET. Ej: -g '<url>'")
-	flag.StringVar(&postURL, "p", "", "Usar método POST. Ej: -p '<url>'")
+	flag.BoolVar(&noColor, "no-color", false, "Muestra la salida del script sin colores")
+	flag.StringVar(&getURL, "g", "", "Usar método GET. Ej: -g <url>")
+	flag.StringVar(&postURL, "p", "", "Usar método POST. Ej: -p <url>")
 	flag.StringVar(&payload, "d", "", "Payload para POST (texto o k=v&x=y)")
 	flag.Var(&hFlags, "H", "Cabeceras adicionales. Ej: -H 'Content-Type: application/json'")
-	flag.IntVar(&threads, "t", 6, "Número de hilos a utilizar")
-	flag.IntVar(&reportS, "report-interval", 2, "Intervalo de reporte en segundos (Default: 2s)")
-	flag.IntVar(&maxReq, "max-req", 1000, "Cantidad máxima de requests a enviar (Default: 1000)")
+	flag.IntVar(&threads, "t", 500, "Número de hilos a utilizar")
+	flag.IntVar(&reportS, "report-interval", 5, "Intervalo de reporte en segundos")
+	flag.IntVar(&maxReq, "max-req", 10000, "Cantidad máxima de requests a enviar")
 
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Uso: %s [opciones]\n\n", os.Args[0])
-		fmt.Fprintln(os.Stderr, "  -h, --help            Muestra la ayuda.")
+		fmt.Println()
+		fmt.Fprintf(os.Stderr, " [!] Uso: %s [opciones]\n\n", os.Args[0])
+		fmt.Fprintln(os.Stderr, "  -h, --help \n\tMuestra la ayuda.")
 		flag.PrintDefaults()
 	}
+
 	flag.Parse()
 
 	if (getURL == "" && postURL == "") || (getURL != "" && postURL != "") {
-		fmt.Println("Debe especificar exactamente uno: -g o -p.")
+		fmt.Println(colorize("\n [!] Debe especificar una URL válida para: -g o -p. \n", yellow, noColor))
 		flag.Usage()
 		os.Exit(1)
 	}
@@ -83,6 +84,19 @@ func parseFlags() Config {
 	}
 	if maxReq <= 0 {
 		maxReq = 1000
+	}
+
+	if method == "GET" && payload != "" {
+		fmt.Println(colorize(" [!] Error: --data/-d no es válido con método GET. Use -p para POST.\n", yellow, noColor))
+		flag.Usage()
+		os.Exit(1)
+	}
+
+	if threads > maxReq {
+		msg := fmt.Sprintf(" [!] Error: El flag -t no puede ser mayor que --max-req (t=%d > max-req=%d).\n", threads, maxReq)
+		fmt.Println(colorize(msg, yellow, noColor))
+		flag.Usage()
+		os.Exit(1)
 	}
 
 	commonHdr := make(http.Header)
@@ -111,7 +125,7 @@ func parseFlags() Config {
 	}
 }
 
-// === Inicialización y Cliente HTTP === //
+// === Inicialización y Cliente HTTP ===
 func newHTTPClient() *http.Client {
 	return &http.Client{
 		Timeout: 15 * time.Second,
@@ -142,7 +156,7 @@ func makeTokens(n int) chan struct{} {
 	return tokens
 }
 
-// === Envío de request === //
+// === Envío de request ===
 func worker(ctx context.Context, cfg Config, client *http.Client, tokens <-chan struct{}, totalSent *atomic.Uint64) {
 	for {
 		select {
@@ -174,7 +188,7 @@ func worker(ctx context.Context, cfg Config, client *http.Client, tokens <-chan 
 	}
 }
 
-// === Output & Reporter === //
+// === Output & Reporter ===
 var (
 	cyan   = "\033[36m"
 	blue   = "\033[34m"
@@ -266,36 +280,72 @@ func reporter(ctx context.Context, cfg Config, done <-chan struct{}, totalSent *
 	}
 }
 
-// === Auxiliares === //
-func normalizeDoubleDash() {
-	if len(os.Args) <= 1 {
-		return
-	}
-	out := []string{os.Args[0]}
-	for _, a := range os.Args[1:] {
-		if strings.HasPrefix(a, "--") && a != "--" {
-			out = append(out, "-"+strings.TrimPrefix(a, "--"))
-		} else {
-			out = append(out, a)
+// === Auxiliares ===
+func preflightCheckStrict(ctx context.Context, client *http.Client, cfg Config) error {
+	buildReq := func(method string) (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, method, cfg.URL, nil)
+		if err != nil {
+			return nil, fmt.Errorf("Check build %s: %v", method, err)
 		}
+		for k, vs := range cfg.Headers {
+			for _, v := range vs {
+				req.Header.Add(k, v)
+			}
+		}
+		return req, nil
 	}
-	os.Args = out
+
+	req, err := buildReq(http.MethodHead)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("Check URL: error (HEAD): %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode >= 200 && resp.StatusCode <= 299 {
+		fmt.Println()
+		fmt.Fprintln(os.Stderr, colorize(fmt.Sprintf("[i] Check URL: %s (HEAD)", resp.Status), green, cfg.NoColor))
+		return nil
+	}
+
+	if resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented {
+		req2, err2 := buildReq(http.MethodGet)
+		if err2 != nil {
+			return err2
+		}
+		resp2, err2 := client.Do(req2)
+		if err2 != nil {
+			return fmt.Errorf("Check URL: error GET %v", err2)
+		}
+		io.Copy(io.Discard, resp2.Body)
+		resp2.Body.Close()
+
+		if resp2.StatusCode >= 200 && resp2.StatusCode <= 299 {
+			fmt.Println()
+			fmt.Fprintln(os.Stderr, colorize(fmt.Sprintf("[i] Check URL: %s (GET)", resp2.Status), green, cfg.NoColor))
+			return nil
+		}
+		return fmt.Errorf("Check GET no estricto: %s (solo 2xx permitido)", resp2.Status)
+	}
+
+	return fmt.Errorf("Check HEAD no estricto: %s (solo 2xx permitido)", resp.Status)
 }
 
-// === main === //
+// === main ===
 var totalSent atomic.Uint64
 
 func main() {
 	cfg := parseFlags()
 	client := newHTTPClient()
 
-	start := time.Now()
-	printConfig(cfg, start)
-	printStart(cfg)
-
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	// Señales (Ctrl+C)
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
@@ -304,6 +354,15 @@ func main() {
 		printInterrupt(cfg)
 		cancel()
 	}()
+
+	if err := preflightCheckStrict(ctx, client, cfg); err != nil {
+		fmt.Fprintln(os.Stderr, colorize(fmt.Sprintf("[!] Check falló (estricto 2xx): %v", err), yellow, cfg.NoColor))
+		os.Exit(3) // 3 = error de red
+	}
+
+	start := time.Now()
+	printConfig(cfg, start)
+	printStart(cfg)
 
 	tokens := makeTokens(cfg.MaxReq)
 
